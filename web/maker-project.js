@@ -274,7 +274,10 @@ $("#sep-btn").addEventListener("click", async () => {
     return;
   }
   try {
-    const { job_id } = await api.post(`/projects/${id}/separate`, { quality: $("#quality").value });
+    const { job_id } = await api.post(`/projects/${id}/separate`, {
+      quality: $("#quality").value,
+      allow_cpu: $("#sep-allow-cpu")?.checked || false,
+    });
     activeJobs.sep = job_id;
     syncPipeBtns();
     watchJob(job_id, $("#sep-progress"),
@@ -655,6 +658,25 @@ function syncQualityInfo() {
 }
 $("#quality").addEventListener("change", syncQualityInfo);
 syncQualityInfo();
+
+// CPU-fallback opt-in: only relevant when an NVIDIA GPU is present but
+// CUDA is broken — the backend refuses to silently run on CPU otherwise.
+const cpuCb = $("#sep-allow-cpu");
+if (cpuCb) {
+  cpuCb.checked = localStorage.getItem("km-sep-allow-cpu") === "1";
+  cpuCb.addEventListener("change", () =>
+    localStorage.setItem("km-sep-allow-cpu", cpuCb.checked ? "1" : "0"));
+  api.get("/separation/capabilities")
+    .then((c) => {
+      if (c.nvidia_smi) $("#sep-cpu-row").hidden = false;
+      if (c.cuda_available === false) {
+        const row = $("#sep-cpu-row");
+        row.style.color = "var(--warn, #ff9f1c)";
+        row.title = `GPU detected (${c.gpu_name || "?"}) but CUDA unavailable (torch ${c.torch || "?"}${c.torch_cuda ? `+cu${c.torch_cuda}` : ""}) — driver too old or CUDA mismatch`;
+      }
+    })
+    .catch(() => {});
+}
 
 load()
   .then(() => { maybeAutoTheme(); ensureSpeakerTheme(); window.__kmHideSplash?.(); })

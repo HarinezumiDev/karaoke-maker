@@ -23,6 +23,9 @@ pub async fn capabilities(State(state): State<AppState>) -> ApiResult<Json<serde
 #[derive(Debug, Deserialize)]
 pub struct SeparateBody {
     pub quality: String,
+    /// Explicit opt-in to CPU inference when a GPU exists but CUDA is broken.
+    #[serde(default)]
+    pub allow_cpu: bool,
 }
 
 /// POST /api/projects/{id}/separate — {quality}
@@ -35,6 +38,6 @@ pub async fn separate(
     state
         .resolve_project_dir(&id)
         .ok_or(ApiError::NotFound)?;
-    let job_id = separation::enqueue_separation(&state, &id, &body.quality).await?;
+    let job_id = separation::enqueue_separation(&state, &id, &body.quality, body.allow_cpu).await?;
     Ok(Json(json!({ "job_id": job_id })))
 }

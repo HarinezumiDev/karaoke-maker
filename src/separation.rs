@@ -22,6 +22,7 @@ pub async fn enqueue_separation(
     state: &AppState,
     project_id: &str,
     quality: &str,
+    allow_cpu: bool,
 ) -> ApiResult<String> {
     if !valid_quality(quality) {
         return Err(ApiError::BadRequest(format!("unknown quality {quality}")));
@@ -37,7 +38,7 @@ pub async fn enqueue_separation(
         state,
         "separation",
         Some(project_id.to_string()),
-        json!({ "quality": quality }),
+        json!({ "quality": quality, "allow_cpu": allow_cpu }),
     )
     .await;
     let st = state.clone();

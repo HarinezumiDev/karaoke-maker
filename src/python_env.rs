@@ -270,13 +270,20 @@ pub async fn ensure_python(state: &AppState, job: Option<&str>) -> ApiResult<Pat
         )
         .await?;
     }
-    if gpu && !torch_cuda_ok(&py).await {
-        ensure_torch_cuda(state, job, &py, 0.07, "installing CUDA torch").await;
+    if gpu {
         if !torch_cuda_ok(&py).await {
-            // GPU is present but torch can't see it — every model will run
-            // on CPU. Say so loudly instead of silently crawling.
-            stage(state, job, 0.08, "warning: CUDA torch unavailable — CPU inference").await;
-            tracing::warn!("nvidia-smi present but torch.cuda.is_available()=false — CPU fallback");
+            ensure_torch_cuda(state, job, &py, 0.07, "installing CUDA torch").await;
+        }
+        if !torch_cuda_ok(&py).await {
+            // GPU is present but torch can't see it. Silently crawling on
+            // CPU for hours is worse than failing — require explicit opt-in.
+            if !job_params_allow_cpu(state, job).await {
+                return Err(ApiError::BadRequest(
+                    "NVIDIA GPU detected but CUDA is unavailable — the driver is too old or the CUDA runtime mismatches. Update the NVIDIA driver, or re-run with “allow CPU fallback” checked (much slower).".into(),
+                ));
+            }
+            stage(state, job, 0.08, "warning: CUDA unavailable — CPU inference (allowed)").await;
+            tracing::warn!("nvidia-smi present but torch.cuda.is_available()=false — CPU fallback (allowed)");
             let diag = tokio::process::Command::new(&py)
                 .args(["-c", "import torch;print(torch.__version__, torch.version.cuda)"])
                 .stdout(Stdio::piped())
@@ -344,6 +351,19 @@ async fn ensure_torch_cuda(
     if torch_cuda_ok(py).await {
         tracing::info!("CUDA torch ready via cu118");
     }
+}
+
+/// Job param `allow_cpu` — user opted into CPU inference despite a GPU
+/// being present (CUDA broken/driver too old). Defaults to false.
+async fn job_params_allow_cpu(state: &AppState, job: Option<&str>) -> bool {
+    let Some(j) = job else { return false };
+    state
+        .jobs
+        .lock()
+        .await
+        .get(j)
+        .and_then(|r| r.params.get("allow_cpu").and_then(|v| v.as_bool()))
+        .unwrap_or(false)
 }
 
 async fn torch_cuda_ok(py: &Path) -> bool {
