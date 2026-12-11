@@ -89,7 +89,15 @@ async fn run_transcribe(
     // Serialize heavy jobs per [jobs] max_concurrent; keep the job "queued" meanwhile.
     jobs::update_job(&state, &job_id, 0.0, "queued").await;
     let _permit = state.job_permits.acquire().await.expect("semaphore closed");
+    if jobs::is_cancelled(&state, &job_id).await {
+        jobs::finish_job(&state, &job_id, JobStatus::Cancelled, None, None).await;
+        return;
+    }
     let result = transcribe_inner(&state, &job_id, &project_id, &body, &input_rel).await;
+    if jobs::is_cancelled(&state, &job_id).await {
+        jobs::finish_job(&state, &job_id, JobStatus::Cancelled, None, None).await;
+        return;
+    }
     match result {
         Ok(()) => {
             jobs::finish_job(&state, &job_id, JobStatus::Done, Some(json!({ "ok": true })), None).await;
@@ -112,6 +120,9 @@ async fn transcribe_inner(
         .ok_or(ApiError::NotFound)?;
     jobs::update_job(state, job_id, 0.02, "setting up python env").await;
     let py = python_env::ensure_transcribe(state, body.diarize, Some(job_id)).await?;
+    if jobs::is_cancelled(state, job_id).await {
+        return Err(ApiError::Internal(anyhow::anyhow!("cancelled")));
+    }
 
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("scripts")
@@ -139,6 +150,9 @@ async fn transcribe_inner(
     }
 
     let mut child = cmd.spawn().map_err(|e| ApiError::Internal(anyhow::anyhow!("spawn failed: {e}")))?;
+    if let Some(pid) = child.id() {
+        jobs::register_pid(state, job_id, pid).await;
+    }
     let stdout = child.stdout.take().expect("piped");
     let stderr = child.stderr.take().expect("piped");
     let stderr_task = tokio::spawn(async move {
@@ -161,6 +175,7 @@ async fn transcribe_inner(
     }
 
     let status = child.wait().await.map_err(ApiError::from)?;
+    jobs::unregister_pid(state, job_id).await;
     let stderr_buf = stderr_task.await.unwrap_or_default();
     if !status.success() || !out.is_file() {
         let tail: String = stderr_buf.chars().rev().take(500).collect::<String>().chars().rev().collect();

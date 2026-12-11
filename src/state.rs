@@ -14,6 +14,8 @@ pub struct AppState {
     pub job_events: broadcast::Sender<JobEvent>,
     /// Gates heavy jobs (separation/transcription) to [jobs] max_concurrent.
     pub job_permits: Arc<tokio::sync::Semaphore>,
+    /// pid of the spawned worker process per running job, for cancellation.
+    pub job_pids: Arc<Mutex<HashMap<String, u32>>>,
     /// Server start time, for stats uptime.
     pub started: std::time::Instant,
     projects_lock: Arc<Mutex<()>>,
@@ -32,6 +34,7 @@ pub enum JobUpdate {
     Progress { progress: f32, stage: String },
     Done { result: serde_json::Value },
     Error { error: String },
+    Cancelled,
 }
 
 impl AppState {
@@ -48,6 +51,7 @@ impl AppState {
             jobs: Arc::new(Mutex::new(HashMap::new())),
             job_events,
             job_permits,
+            job_pids: Arc::new(Mutex::new(HashMap::new())),
             projects_lock: Arc::new(Mutex::new(())),
             projects_cache: Arc::new(RwLock::new(HashMap::new())),
         })

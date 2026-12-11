@@ -24,6 +24,10 @@ pub async fn enqueue_ingest(state: &AppState, project_id: &str, params: Value) -
 /// Run an ingest job: params.source = "file" | "url".
 pub async fn run_ingest_job(state: AppState, job_id: String, project_id: String, params: Value) {
     let result = ingest_inner(&state, &job_id, &project_id, &params).await;
+    if jobs::is_cancelled(&state, &job_id).await {
+        jobs::finish_job(&state, &job_id, crate::jobs::JobStatus::Cancelled, None, None).await;
+        return;
+    }
     match result {
         Ok(meta) => {
             jobs::finish_job(
@@ -77,6 +81,9 @@ async fn ingest_inner(
         .and_then(|s| s.as_str())
         .unwrap_or("file");
     jobs::update_job(state, job_id, 0.01, "starting").await;
+    if jobs::is_cancelled(state, job_id).await {
+        return Err(ApiError::Internal(anyhow::anyhow!("cancelled")));
+    }
 
     let original: Option<PathBuf> = match source {
         "file" => {
@@ -357,6 +364,9 @@ async fn download_youtube(
     let mut child = cmd.spawn().map_err(|e| {
         ApiError::Internal(anyhow::anyhow!("yt-dlp spawn failed: {e}"))
     })?;
+    if let Some(pid) = child.id() {
+        jobs::register_pid(state, job_id, pid).await;
+    }
 
     use tokio::io::{AsyncBufReadExt, BufReader};
     let stdout = child.stdout.take().expect("piped stdout");
@@ -383,6 +393,7 @@ async fn download_youtube(
         }
     }
     let status = child.wait().await.map_err(ApiError::from)?;
+    jobs::unregister_pid(state, job_id).await;
     if !status.success() {
         let stderr = child.stderr.take();
         let _ = stderr;

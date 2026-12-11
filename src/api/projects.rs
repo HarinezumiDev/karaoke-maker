@@ -375,6 +375,10 @@ pub async fn export(
     let job_id2 = job_id.clone();
     tokio::spawn(async move {
         let result = run_export(&state2, &job_id2, &id2).await;
+        if crate::api::jobs::is_cancelled(&state2, &job_id2).await {
+            crate::api::jobs::finish_job(&state2, &job_id2, crate::jobs::JobStatus::Cancelled, None, None).await;
+            return;
+        }
         match result {
             Ok(()) => {
                 crate::api::jobs::finish_job(&state2, &job_id2, crate::jobs::JobStatus::Done, Some(json!({})), None).await;
@@ -446,6 +450,10 @@ async fn run_export(state: &AppState, job_id: &str, id: &str) -> ApiResult<()> {
     });
     let mut last_stage = String::new();
     while let Some((w, t)) = rx.recv().await {
+        if crate::api::jobs::is_cancelled(state, job_id).await {
+            pack.abort();
+            return Err(ApiError::Internal(anyhow::anyhow!("cancelled")));
+        }
         if t > 0 {
             let frac = (w as f64 / t as f64).clamp(0.0, 1.0) as f32;
             let stage = format!("packing — {}%", (frac * 100.0).round() as u32);

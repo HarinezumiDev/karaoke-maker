@@ -272,6 +272,21 @@ pub async fn ensure_python(state: &AppState, job: Option<&str>) -> ApiResult<Pat
     }
     if gpu && !torch_cuda_ok(&py).await {
         ensure_torch_cuda(state, job, &py, 0.07, "installing CUDA torch").await;
+        if !torch_cuda_ok(&py).await {
+            // GPU is present but torch can't see it — every model will run
+            // on CPU. Say so loudly instead of silently crawling.
+            stage(state, job, 0.08, "warning: CUDA torch unavailable — CPU inference").await;
+            tracing::warn!("nvidia-smi present but torch.cuda.is_available()=false — CPU fallback");
+            let diag = tokio::process::Command::new(&py)
+                .args(["-c", "import torch;print(torch.__version__, torch.version.cuda)"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .output()
+                .await
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default();
+            tracing::warn!("torch probe: {diag}");
+        }
     }
     // Installed != importable: a broken native dep (libstdc++, CUDA) only
     // shows up at import time — verify now so the job error is readable.
@@ -300,16 +315,34 @@ async fn ensure_torch_cuda(
     )
     .await
     {
-        Ok(()) => return,
+        Ok(()) if torch_cuda_ok(py).await => return,
+        Ok(()) => tracing::warn!("{label} installed but CUDA still unavailable"),
         Err(e) => tracing::warn!("{label} from cu124 index failed: {e}"),
     }
     stage(state, job, progress, "installing torch (PyPI)").await;
-    match pip_install(state, job, py, &["torch", "torchaudio"], None, progress, "installing torch").await {
-        Ok(()) => {}
-        Err(e) => {
-            tracing::warn!("torch install failed entirely: {e}");
-            stage(state, job, progress, "torch install failed — CPU fallback").await;
-        }
+    // PyPI "success" isn't enough — the wheel may still lack working CUDA
+    // (old driver). Only stop when torch.cuda actually comes up.
+    if pip_install(state, job, py, &["torch", "torchaudio"], None, progress, "installing torch").await.is_ok()
+        && torch_cuda_ok(py).await
+    {
+        return;
+    }
+    // Old drivers (pre-525) can't run cu124/cu126 — cu118 is the last resort.
+    stage(state, job, progress, "installing torch (cu118)").await;
+    if let Err(e) = pip_install(
+        state, job, py,
+        &["torch", "torchaudio"],
+        Some("https://download.pytorch.org/whl/cu118"),
+        progress,
+        "installing torch",
+    )
+    .await
+    {
+        tracing::warn!("torch install failed entirely: {e}");
+        stage(state, job, progress, "torch install failed — CPU fallback").await;
+    }
+    if torch_cuda_ok(py).await {
+        tracing::info!("CUDA torch ready via cu118");
     }
 }
 
@@ -352,7 +385,9 @@ pub async fn probe_capabilities(state: &AppState) -> serde_json::Value {
         "ffmpeg": which::which("ffmpeg").is_ok(),
         "yt_dlp": crate::tools::ytdlp_available(&state.config),
         "torch": null,
+        "torch_cuda": null,
         "cuda_available": null,
+        "ort_providers": null,
         "gpu_name": null,
         "audio_separator": false,
         "faster_whisper": false,
@@ -362,7 +397,7 @@ pub async fn probe_capabilities(state: &AppState) -> serde_json::Value {
     if py.exists() {
         let script = r#"
 import json, sys
-info = {"audio_separator": False, "faster_whisper": False, "pyannote": False, "torch": None, "cuda_available": None, "gpu_name": None}
+info = {"audio_separator": False, "faster_whisper": False, "pyannote": False, "torch": None, "torch_cuda": None, "cuda_available": None, "ort_providers": None, "gpu_name": None}
 for mod, key in [("audio_separator","audio_separator"),("faster_whisper","faster_whisper"),("pyannote.audio","pyannote")]:
     try:
         __import__(mod)
@@ -372,9 +407,15 @@ for mod, key in [("audio_separator","audio_separator"),("faster_whisper","faster
 try:
     import torch
     info["torch"] = torch.__version__
+    info["torch_cuda"] = getattr(torch.version, "cuda", None)
     info["cuda_available"] = bool(torch.cuda.is_available())
     if info["cuda_available"]:
         info["gpu_name"] = torch.cuda.get_device_name(0)
+except Exception:
+    pass
+try:
+    import onnxruntime as ort
+    info["ort_providers"] = ort.get_available_providers()
 except Exception:
     pass
 print("__JSON__" + json.dumps(info))

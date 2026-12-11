@@ -54,7 +54,16 @@ async fn run_separation_job(state: AppState, job_id: String, project_id: String,
     // Serialize heavy jobs per [jobs] max_concurrent; keep the job "queued" meanwhile.
     jobs::update_job(&state, &job_id, 0.0, "queued").await;
     let _permit = state.job_permits.acquire().await.expect("semaphore closed");
-    match separation_inner(&state, &job_id, &project_id, &quality).await {
+    if jobs::is_cancelled(&state, &job_id).await {
+        jobs::finish_job(&state, &job_id, JobStatus::Cancelled, None, None).await;
+        return;
+    }
+    let cancelled = separation_inner(&state, &job_id, &project_id, &quality).await;
+    if jobs::is_cancelled(&state, &job_id).await {
+        jobs::finish_job(&state, &job_id, JobStatus::Cancelled, None, None).await;
+        return;
+    }
+    match cancelled {
         Ok(meta) => {
             jobs::finish_job(
                 &state,
@@ -96,6 +105,9 @@ async fn separation_inner(
     // Python env (venv + audio-separator). First run downloads torch — slow.
     jobs::update_job(state, job_id, 0.02, "setting up python env").await;
     let py = python_env::ensure_python(state, Some(job_id)).await?;
+    if jobs::is_cancelled(state, job_id).await {
+        return Err(ApiError::Internal(anyhow::anyhow!("cancelled")));
+    }
 
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("scripts")
@@ -130,6 +142,9 @@ async fn separation_inner(
     let mut child = cmd.spawn().map_err(|e| {
         ApiError::Internal(anyhow::anyhow!("separate.py spawn failed: {e}"))
     })?;
+    if let Some(pid) = child.id() {
+        jobs::register_pid(state, job_id, pid).await;
+    }
 
     let stdout = child.stdout.take().expect("piped");
     let stderr = child.stderr.take().expect("piped");
@@ -158,6 +173,7 @@ async fn separation_inner(
     }
 
     let status = child.wait().await.map_err(ApiError::from)?;
+    jobs::unregister_pid(state, job_id).await;
     let stderr_buf = stderr_task.await.unwrap_or_default();
 
     if !status.success() {

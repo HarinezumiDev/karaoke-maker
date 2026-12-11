@@ -73,8 +73,24 @@ function renderSources() {
   if (!has[sel.value]) sel.value = has.working ? "working" : has.instrumental ? "instrumental" : "vocals";
   const src = has[sel.value] ? sel.value : null;
   if (src) player.src = fileUrl(project[src === "working" ? "working_audio" : src]);
-  $("#sep-btn").disabled = !project.working_audio;
-  $("#sep-btn").textContent = project.instrumental ? "Re-separate" : "Separate stems";
+  syncPipeBtns();
+}
+
+// Buttons double as cancel while their job runs: activeJobs[kind] = job_id.
+const activeJobs = {};
+function syncPipeBtns() {
+  const sep = $("#sep-btn");
+  sep.disabled = !project?.working_audio && !activeJobs.sep;
+  sep.textContent = activeJobs.sep ? "Cancel" : project?.instrumental ? "Re-separate" : "Separate stems";
+  const asr = $("#asr-btn");
+  asr.textContent = activeJobs.asr ? "Cancel" : "Auto-subtitles";
+  const exp = $("#export-btn");
+  exp.textContent = activeJobs.export ? "Cancel" : "⇩ Build .zip";
+  exp.disabled = !project?.working_audio && !activeJobs.export;
+}
+function clearJob(kind) {
+  delete activeJobs[kind];
+  syncPipeBtns();
 }
 
 $("#source-select").addEventListener("change", () => setPlayerSource($("#source-select").value));
@@ -89,16 +105,20 @@ $("#meta-save").addEventListener("click", async () => {
 
 $("#export-btn").addEventListener("click", async () => {
   const btn = $("#export-btn"), bar = $("#export-progress");
-  btn.disabled = true;
+  if (activeJobs.export) {
+    try { await api.post(`/jobs/${activeJobs.export}/cancel`, {}); } catch (e) { toast(e.message, true); }
+    return;
+  }
   try {
     const { job_id } = await api.post(`/projects/${id}/export`, {});
+    activeJobs.export = job_id;
+    syncPipeBtns();
     watchJob(job_id, bar, () => {
-      btn.disabled = false;
+      clearJob("export");
       location.href = `/api/projects/${id}/export?job_id=${job_id}`;
-    }, () => { btn.disabled = false; });
+    }, () => { clearJob("export"); }, () => { clearJob("export"); });
   } catch (e) {
     toast(e.message, true);
-    btn.disabled = false;
   }
 });
 
@@ -106,7 +126,7 @@ $("#export-btn").addEventListener("click", async () => {
 
 const watchedJobs = new Set();
 
-function watchJob(jobId, bar, onDone, onError) {
+function watchJob(jobId, bar, onDone, onError, onCancel) {
   if (watchedJobs.has(jobId)) return;
   watchedJobs.add(jobId);
   bar.hidden = false;
@@ -134,11 +154,19 @@ function watchJob(jobId, bar, onDone, onError) {
     label.textContent = stage ? `${stage}${pct}` : "";
     if (stage) $("#job-status").textContent = stage;
   };
-  const finish = (ok, err) => {
+  const finish = (ok, err, cancelled) => {
     if (finished) return;
     finished = true;
     clearInterval(poll);
     es.close();
+    if (cancelled) {
+      label.textContent = "cancelled";
+      $("#job-status").textContent = "";
+      const cp = bar.parentElement.querySelector(".job-copy");
+      if (cp) cp.hidden = true;
+      (onCancel || onDone) && (onCancel || onDone)();
+      return;
+    }
     if (ok) {
       label.textContent = "done";
       $("#job-status").textContent = "";
@@ -166,6 +194,7 @@ function watchJob(jobId, bar, onDone, onError) {
   const applyJob = (job) => {
     if (job.status === "done") return finish(true);
     if (job.status === "error") return finish(false, job.error);
+    if (job.status === "cancelled") return finish(false, null, true);
     show(job.progress, job.status === "queued" ? "queued" : job.stage);
   };
   $("#job-status").textContent = "starting…";
@@ -178,6 +207,8 @@ function watchJob(jobId, bar, onDone, onError) {
       finish(true);
     } else if (ev.update.type === "error") {
       finish(false, ev.update.error);
+    } else if (ev.update.type === "cancelled") {
+      finish(false, null, true);
     }
   });
   es.onerror = () => { if (!finished) $("#job-status").textContent = "reconnecting…"; };
@@ -195,13 +226,17 @@ async function resumeJobWatch() {
       .filter((j) => j.status === "queued" || j.status === "running")
       .sort((a, b) => b.created_at - a.created_at)[0];
     if (active) {
+      const kindKey = { separation: "sep", transcribe: "asr", export: "export" }[active.kind];
       const barFor = { transcribe: $("#asr-progress"), export: $("#export-progress") }[active.kind] || $("#sep-progress");
+      if (kindKey) activeJobs[kindKey] = active.id;
+      syncPipeBtns();
       if (["separation", "transcribe", "export"].includes(active.kind)) {
         watchJob(active.id, barFor, () => {
+          clearJob(kindKey);
           if (active.kind === "export") {
             location.href = `/api/projects/${id}/export?job_id=${active.id}`;
           } else load();
-        });
+        }, () => { clearJob(kindKey); }, () => { clearJob(kindKey); load(); });
       }
       return;
     }
@@ -234,13 +269,26 @@ async function resumeJobWatch() {
 }
 
 $("#sep-btn").addEventListener("click", async () => {
+  if (activeJobs.sep) {
+    try { await api.post(`/jobs/${activeJobs.sep}/cancel`, {}); } catch (e) { toast(e.message, true); }
+    return;
+  }
   try {
     const { job_id } = await api.post(`/projects/${id}/separate`, { quality: $("#quality").value });
-    watchJob(job_id, $("#sep-progress"), () => load());
+    activeJobs.sep = job_id;
+    syncPipeBtns();
+    watchJob(job_id, $("#sep-progress"),
+      () => { clearJob("sep"); load(); },
+      () => { clearJob("sep"); },
+      () => { clearJob("sep"); load(); });
   } catch (e) { toast(e.message, true); }
 });
 
 $("#asr-btn").addEventListener("click", async () => {
+  if (activeJobs.asr) {
+    try { await api.post(`/jobs/${activeJobs.asr}/cancel`, {}); } catch (e) { toast(e.message, true); }
+    return;
+  }
   const body = {
     model: $("#asr-model").value,
     device: $("#asr-device").value,
@@ -248,7 +296,12 @@ $("#asr-btn").addEventListener("click", async () => {
   };
   try {
     const { job_id } = await api.post(`/projects/${id}/transcribe`, body);
-    watchJob(job_id, $("#asr-progress"), async () => { await load(); });
+    activeJobs.asr = job_id;
+    syncPipeBtns();
+    watchJob(job_id, $("#asr-progress"),
+      async () => { clearJob("asr"); await load(); },
+      () => { clearJob("asr"); },
+      async () => { clearJob("asr"); await load(); });
   } catch (e) { toast(e.message, true); }
 });
 

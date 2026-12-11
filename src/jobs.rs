@@ -10,6 +10,7 @@ pub enum JobStatus {
     Running,
     Done,
     Error,
+    Cancelled,
 }
 
 #[derive(Clone, Debug)]
@@ -27,6 +28,8 @@ pub struct JobRecord {
     pub created_at: i64,
     /// Serializes mutations to this record.
     pub lock: Arc<Mutex<()>>,
+    /// Set by POST /jobs/{id}/cancel — workers check it and stop.
+    pub cancel: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl JobRecord {
@@ -50,6 +53,7 @@ impl JobRecord {
             log_path,
             created_at: now_unix(),
             lock: Arc::new(Mutex::new(())),
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -86,4 +90,25 @@ pub fn now_unix() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// Kill a spawned worker process by pid (unix SIGKILL / Windows taskkill).
+pub fn kill_pid(pid: u32) {
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new("kill")
+            .arg("-9")
+            .arg(pid.to_string())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/F", "/T"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
 }

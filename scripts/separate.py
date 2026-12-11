@@ -125,7 +125,12 @@ def run_separator(input_path: str, model: str, model_dir: str, work_dir: Path,
     ) if Path(model_dir).is_dir() else False
     emit(base, f"{'loading' if cached else 'downloading'} model {model}")
     sep.load_model(model_filename=model)
-    emit(base + span * 0.45, f"model {model} loaded")
+    # Surface the real inference device — audio-separator falls back to CPU
+    # silently when torch.cuda is unavailable, which looks like a hang.
+    dev = getattr(sep, "torch_device", None)
+    devname = getattr(dev, "type", str(dev))
+    ortp = getattr(sep, "onnx_execution_provider", None) or ["cpu"]
+    emit(base + span * 0.45, f"model {model} loaded — {devname}/{','.join(ortp)}")
     raw = sep.separate(input_path)
 
     # audio-separator may return bare filenames relative to output_dir.

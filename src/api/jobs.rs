@@ -38,6 +38,46 @@ pub async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// True when the job's cancel flag is set.
+pub async fn is_cancelled(state: &AppState, id: &str) -> bool {
+    state
+        .jobs
+        .lock()
+        .await
+        .get(id)
+        .map(|j| j.cancel.load(std::sync::atomic::Ordering::Relaxed))
+        .unwrap_or(false)
+}
+
+/// Remember the spawned worker pid so /cancel can kill it.
+pub async fn register_pid(state: &AppState, id: &str, pid: u32) {
+    state.job_pids.lock().await.insert(id.to_string(), pid);
+}
+
+pub async fn unregister_pid(state: &AppState, id: &str) {
+    state.job_pids.lock().await.remove(id);
+}
+
+/// POST /api/jobs/{id}/cancel — flag the job and kill its worker process.
+pub async fn cancel(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let (active, pid) = {
+        let jobs = state.jobs.lock().await;
+        let job = jobs.get(&id).ok_or(ApiError::NotFound)?;
+        let active = matches!(job.status, JobStatus::Queued | JobStatus::Running);
+        job.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let pid = state.job_pids.lock().await.get(&id).copied();
+        (active, pid)
+    };
+    if let Some(pid) = pid {
+        crate::jobs::kill_pid(pid);
+    }
+    Ok(Json(json!({ "cancelled": active })))
+}
+
 #[derive(Debug, Deserialize)]
 pub struct EventsQuery {
     /// Only events for this job id.
@@ -129,6 +169,8 @@ pub async fn finish_job(state: &AppState, id: &str, status: JobStatus, result: O
             job.stage = "done".into();
         } else if status == JobStatus::Error {
             job.stage = "error".into();
+        } else if status == JobStatus::Cancelled {
+            job.stage = "cancelled".into();
         }
         let _ = state.job_events.send(JobEvent {
             job_id: id.to_string(),
@@ -139,6 +181,7 @@ pub async fn finish_job(state: &AppState, id: &str, status: JobStatus, result: O
                 JobStatus::Error => crate::state::JobUpdate::Error {
                     error: error.unwrap_or_else(|| "unknown".into()),
                 },
+                JobStatus::Cancelled => crate::state::JobUpdate::Cancelled,
                 _ => crate::state::JobUpdate::Progress {
                     progress: job.progress,
                     stage: job.stage.clone(),

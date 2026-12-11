@@ -71,6 +71,7 @@ pub fn router(state: AppState) -> Router {
             "/jobs/{id}",
             get(api::jobs::get_one).delete(api::jobs::delete),
         )
+        .route("/jobs/{id}/cancel", post(api::jobs::cancel))
         .route("/separation/capabilities", get(api::separation::capabilities))
         .route("/projects/{id}/separate", post(api::separation::separate))
         .route("/lyrics/providers", get(api::lyrics::providers_list))
