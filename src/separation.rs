@@ -126,6 +126,9 @@ async fn separation_inner(
     jobs::update_job(state, job_id, 0.1, "starting separation").await;
 
     let mut cmd = tokio::process::Command::new(&py);
+    if let Some(lp) = python_env::cuda_ld_library_path() {
+        cmd.env("LD_LIBRARY_PATH", lp);
+    }
     cmd.arg(&script)
         .args([
             "--input",

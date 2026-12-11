@@ -12,6 +12,43 @@ async fn stage(state: &AppState, job: Option<&str>, progress: f32, s: &str) {
     }
 }
 
+/// Directories that may hold the NVIDIA driver lib (libcuda.so.1). pip
+/// wheels bundle the CUDA *runtime*, but the *driver* lib must come from
+/// the system — and nonstandard installs (RPM Fusion, .run, containers)
+/// leave it outside the default linker path.
+#[cfg(unix)]
+fn cuda_lib_dirs() -> Vec<String> {
+    [
+        "/usr/lib64",
+        "/usr/lib",
+        "/usr/lib/x86_64-linux-gnu",
+        "/run/opengl-driver/lib",
+        "/opt/cuda/lib64",
+    ]
+    .iter()
+    .filter(|d| Path::new(d).join("libcuda.so.1").exists())
+    .map(|s| s.to_string())
+    .collect()
+}
+#[cfg(not(unix))]
+fn cuda_lib_dirs() -> Vec<String> {
+    Vec::new()
+}
+
+/// LD_LIBRARY_PATH for spawned python workers so they can find libcuda.
+/// Returns None when no driver lib exists outside the default path.
+pub fn cuda_ld_library_path() -> Option<String> {
+    let dirs = cuda_lib_dirs();
+    if dirs.is_empty() {
+        return None;
+    }
+    let mut parts = dirs;
+    if let Ok(existing) = std::env::var("LD_LIBRARY_PATH") {
+        parts.extend(existing.split(':').filter(|s| !s.is_empty()).map(String::from));
+    }
+    Some(parts.join(":"))
+}
+
 fn venv_python(venv: &Path) -> PathBuf {
     if cfg!(windows) {
         venv.join("Scripts").join("python.exe")
@@ -218,13 +255,14 @@ async fn module_importable(py: &Path, module: &str) -> bool {
 /// install fine yet die at import (missing libstdc++, CUDA mismatch),
 /// and that stderr is the only place the real reason lives.
 async fn import_stderr(py: &Path, module: &str) -> Option<String> {
-    let out = tokio::process::Command::new(py)
-        .args(["-c", &format!("import {module}")])
+    let mut cmd = tokio::process::Command::new(py);
+    cmd.args(["-c", &format!("import {module}")])
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .ok()?;
+        .stderr(Stdio::piped());
+    if let Some(lp) = cuda_ld_library_path() {
+        cmd.env("LD_LIBRARY_PATH", lp);
+    }
+    let out = cmd.output().await.ok()?;
     if out.status.success() {
         return None;
     }
@@ -278,9 +316,10 @@ pub async fn ensure_python(state: &AppState, job: Option<&str>) -> ApiResult<Pat
             // GPU is present but torch can't see it. Silently crawling on
             // CPU for hours is worse than failing — require explicit opt-in.
             if !job_params_allow_cpu(state, job).await {
-                return Err(ApiError::BadRequest(
-                    "NVIDIA GPU detected but CUDA is unavailable — the driver is too old or the CUDA runtime mismatches. Update the NVIDIA driver, or re-run with “allow CPU fallback” checked (much slower).".into(),
-                ));
+                let diag = torch_cuda_diag(&py).await;
+                return Err(ApiError::BadRequest(format!(
+                    "NVIDIA GPU detected but PyTorch cannot initialize CUDA: {diag}. Update the NVIDIA driver / CUDA runtime, or re-run with “allow CPU fallback” checked (much slower)."
+                )));
             }
             stage(state, job, 0.08, "warning: CUDA unavailable — CPU inference (allowed)").await;
             tracing::warn!("nvidia-smi present but torch.cuda.is_available()=false — CPU fallback (allowed)");
@@ -367,13 +406,39 @@ async fn job_params_allow_cpu(state: &AppState, job: Option<&str>) -> bool {
 }
 
 async fn torch_cuda_ok(py: &Path) -> bool {
-    let out = tokio::process::Command::new(py)
-        .args(["-c", "import torch;print(torch.cuda.is_available())"])
+    let mut cmd = tokio::process::Command::new(py);
+    cmd.args(["-c", "import torch;print(torch.cuda.is_available())"])
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .await;
+        .stderr(Stdio::null());
+    if let Some(lp) = cuda_ld_library_path() {
+        cmd.env("LD_LIBRARY_PATH", lp);
+    }
+    let out = cmd.output().await;
     matches!(out, Ok(o) if o.status.success() && String::from_utf8_lossy(&o.stdout).contains("True"))
+}
+
+/// Real reason CUDA init fails (missing libcuda.so.1, driver mismatch…)
+/// — `is_available()` only says false, init() throws the actual error.
+async fn torch_cuda_diag(py: &Path) -> String {
+    let mut cmd = tokio::process::Command::new(py);
+    cmd.args(["-c", "import torch;torch.cuda.init()"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    if let Some(lp) = cuda_ld_library_path() {
+        cmd.env("LD_LIBRARY_PATH", lp);
+    }
+    match cmd.output().await {
+        Ok(o) if o.status.success() => "unknown".into(),
+        Ok(o) => String::from_utf8_lossy(&o.stderr)
+            .chars()
+            .rev()
+            .take(400)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect(),
+        Err(e) => e.to_string(),
+    }
 }
 
 /// Ensure venv with faster-whisper (+ pyannote if diarizing).
