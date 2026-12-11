@@ -136,17 +136,42 @@ pub async fn ensure_python(state: &AppState, job: Option<&str>) -> ApiResult<Pat
         .await?;
     }
     if gpu && !torch_cuda_ok(&py).await {
-        // Prefer CUDA torch on GPU machines.
-        let _ = pip_install(
-            state, job, &py,
-            &["torch", "torchaudio"],
-            Some("https://download.pytorch.org/whl/cu124"),
-            0.07,
-            "installing CUDA torch",
-        )
-        .await;
+        ensure_torch_cuda(state, job, &py, 0.07, "installing CUDA torch").await;
     }
     Ok(py)
+}
+
+/// Best-effort CUDA torch: try the cu124 index first (Windows needs it),
+/// then plain PyPI — Linux wheels bundle CUDA via nvidia-* deps and cover
+/// Python versions the cu124 index lags behind. Never fatal: separation
+/// and whisper still run on CPU when this fails.
+async fn ensure_torch_cuda(
+    state: &AppState,
+    job: Option<&str>,
+    py: &Path,
+    progress: f32,
+    label: &str,
+) {
+    match pip_install(
+        state, job, py,
+        &["torch", "torchaudio"],
+        Some("https://download.pytorch.org/whl/cu124"),
+        progress,
+        label,
+    )
+    .await
+    {
+        Ok(()) => return,
+        Err(e) => tracing::warn!("{label} from cu124 index failed: {e}"),
+    }
+    stage(state, job, progress, "installing torch (PyPI)").await;
+    match pip_install(state, job, py, &["torch", "torchaudio"], None, progress, "installing torch").await {
+        Ok(()) => {}
+        Err(e) => {
+            tracing::warn!("torch install failed entirely: {e}");
+            stage(state, job, progress, "torch install failed — CPU fallback").await;
+        }
+    }
 }
 
 async fn torch_cuda_ok(py: &Path) -> bool {
@@ -169,14 +194,7 @@ pub async fn ensure_transcribe(state: &AppState, diarize: bool, job: Option<&str
         pip_install(state, job, &py, &["pyannote.audio"], None, 0.06, "installing pyannote").await?;
         // pyannote needs torch; ensure CUDA build on GPU machines.
         if which::which("nvidia-smi").is_ok() && !torch_cuda_ok(&py).await {
-            let _ = pip_install(
-                state, job, &py,
-                &["torch", "torchaudio"],
-                Some("https://download.pytorch.org/whl/cu124"),
-                0.08,
-                "installing CUDA torch",
-            )
-            .await;
+            ensure_torch_cuda(state, job, &py, 0.08, "installing CUDA torch").await;
         }
     }
     Ok(py)

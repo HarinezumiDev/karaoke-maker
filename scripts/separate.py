@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from pathlib import Path
 
 # quality -> list of model filenames (audio-separator / UVR ecosystem).
@@ -216,11 +217,16 @@ def main() -> int:
             outputs = run_separator(args.input, model, args.model_dir, work, base, span)
         except Exception as e:
             emit(base, f"model {model} failed: {e}")
+            # stderr is captured by the Rust job runner — the stage label
+            # alone is transient, so the real traceback must land here.
+            traceback.print_exc()
             return 2
         norm = normalize_outputs(outputs)
         emit(base + span * 0.9, f"model {model} done")
         if "vocals" not in norm or "instrumental" not in norm:
-            emit(base, f"model {model} missing stems: {sorted(norm)}")
+            msg = f"model {model} missing stems: {sorted(norm)}"
+            emit(base, msg)
+            print(msg, file=sys.stderr)
             return 3
         per_model.append(norm)
 

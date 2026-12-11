@@ -91,6 +91,7 @@ def main() -> int:
         from faster_whisper import WhisperModel
     except ImportError:
         emit(0, "error", error="faster-whisper not installed")
+        print("faster-whisper not installed in venv", file=sys.stderr)
         return 2
 
     device = args.device
