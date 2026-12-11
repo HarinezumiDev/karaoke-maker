@@ -28,9 +28,42 @@ pub async fn ensure_venv(state: &AppState, job: Option<&str>) -> ApiResult<PathB
         return Ok(py);
     }
     stage(state, job, 0.02, "creating python venv").await;
-    let system_py = which::which("python3")
-        .or_else(|_| which::which("python"))
-        .map_err(|_| ApiError::BadRequest("python3 not found".into()))?;
+    // Preferred path: bundled uv → managed standalone CPython 3.12. No
+    // system python/pip involved — works on any machine with network.
+    if let Some(uv) = crate::tools::ensure_uv(state).await {
+        let cache = state.config.data_dir.join("cache").join("uv");
+        let pyinst = state.config.data_dir.join("python");
+        // Ensure the interpreter exists (downloads ~40MB standalone build).
+        let _ = tokio::process::Command::new(&uv)
+            .args(["python", "install", "3.12"])
+            .env("UV_CACHE_DIR", &cache)
+            .env("UV_PYTHON_INSTALL_DIR", &pyinst)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        let ok = tokio::process::Command::new(&uv)
+            .args(["venv", "--python", "3.12"])
+            .arg(&venv)
+            .env("UV_CACHE_DIR", &cache)
+            .env("UV_PYTHON_INSTALL_DIR", &pyinst)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .status()
+            .await
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            return Ok(py);
+        }
+        tracing::warn!("uv venv failed — falling back to system python");
+    }
+    // Fallback: system interpreter (ML deps lag behind CPython — prefer
+    // a conservative version when several are installed).
+    let system_py = ["python3.12", "python3.13", "python3.11", "python3"]
+        .iter()
+        .find_map(|n| which::which(n).ok())
+        .ok_or_else(|| ApiError::BadRequest("python3 not found".into()))?;
 
     let status = tokio::process::Command::new(&system_py)
         .args(["-m", "venv"])
@@ -55,6 +88,24 @@ pub async fn ensure_venv(state: &AppState, job: Option<&str>) -> ApiResult<PathB
     if !s.success() {
         tracing::warn!("pip upgrade failed (continuing anyway)");
     }
+    // Cutting-edge CPython often lacks binary wheels for ML deps — the
+    // install succeeds but native imports die later. Warn early.
+    if let Ok(out) = tokio::process::Command::new(&py)
+        .args(["-c", "import sys;print(sys.version_info.major,sys.version_info.minor)"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .await
+    {
+        let v = String::from_utf8_lossy(&out.stdout);
+        let mut it = v.split_whitespace().filter_map(|n| n.parse::<u32>().ok());
+        if let (Some(3), Some(minor)) = (it.next(), it.next()) {
+            if minor >= 13 {
+                tracing::warn!("python {v} is very new — ML deps may lack wheels; python3.12 is safer");
+                stage(state, job, 0.04, "warning: very new python — deps may fail").await;
+            }
+        }
+    }
     Ok(py)
 }
 
@@ -68,6 +119,10 @@ async fn pip_install(
     label: &str,
 ) -> ApiResult<()> {
     stage(state, job, progress, label).await;
+    // Preferred path: bundled uv — no pip inside the venv needed.
+    if let Some(uv) = crate::tools::ensure_uv(state).await {
+        return uv_pip_install(&uv, py, &state.config.data_dir, packages, index_url).await;
+    }
     // Wheels unpack into TMPDIR; /tmp is a small tmpfs — keep it on the data disk.
     let pip_tmp = state.config.data_dir.join("tmp");
     let _ = std::fs::create_dir_all(&pip_tmp);
@@ -107,6 +162,47 @@ async fn pip_install(
     )))
 }
 
+/// uv pip install into the managed venv — same retry/error shape as pip.
+async fn uv_pip_install(
+    uv: &Path,
+    py: &Path,
+    data_dir: &Path,
+    packages: &[&str],
+    index_url: Option<&str>,
+) -> ApiResult<()> {
+    let cache = data_dir.join("cache").join("uv");
+    let pyinst = data_dir.join("python");
+    let mut last_err = String::new();
+    for attempt in 1..=3 {
+        let mut cmd = tokio::process::Command::new(uv);
+        cmd.env("UV_CACHE_DIR", &cache)
+            .env("UV_PYTHON_INSTALL_DIR", &pyinst);
+        cmd.args(["pip", "install", "--python"]).arg(py);
+        if let Some(idx) = index_url {
+            cmd.args(["--index-url", idx]);
+        }
+        cmd.args(packages)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        match cmd.output().await {
+            Ok(out) if out.status.success() => return Ok(()),
+            Ok(out) => {
+                last_err = String::from_utf8_lossy(&out.stderr)
+                    .chars()
+                    .take(400)
+                    .collect::<String>();
+            }
+            Err(e) => last_err = e.to_string(),
+        }
+        if attempt < 3 {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        }
+    }
+    Err(ApiError::Internal(anyhow::anyhow!(
+        "uv pip install {packages:?} failed after 3 attempts: {last_err}"
+    )))
+}
+
 async fn module_importable(py: &Path, module: &str) -> bool {
     tokio::process::Command::new(py)
         .args(["-c", &format!("import {module}")])
@@ -118,6 +214,43 @@ async fn module_importable(py: &Path, module: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Import probe that returns the stderr tail on failure — packages can
+/// install fine yet die at import (missing libstdc++, CUDA mismatch),
+/// and that stderr is the only place the real reason lives.
+async fn import_stderr(py: &Path, module: &str) -> Option<String> {
+    let out = tokio::process::Command::new(py)
+        .args(["-c", &format!("import {module}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .ok()?;
+    if out.status.success() {
+        return None;
+    }
+    Some(
+        String::from_utf8_lossy(&out.stderr)
+            .chars()
+            .rev()
+            .take(400)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect(),
+    )
+}
+
+/// Fail with the real import error instead of letting the pipeline script
+/// die later with a bare exit code.
+async fn require_importable(py: &Path, module: &str) -> ApiResult<()> {
+    if let Some(err) = import_stderr(py, module).await {
+        return Err(ApiError::Internal(anyhow::anyhow!(
+            "{module} import failed: {err}"
+        )));
+    }
+    Ok(())
+}
+
 /// Ensure venv with audio-separator (separation pipeline).
 pub async fn ensure_python(state: &AppState, job: Option<&str>) -> ApiResult<PathBuf> {
     let py = ensure_venv(state, job).await?;
@@ -126,11 +259,13 @@ pub async fn ensure_python(state: &AppState, job: Option<&str>) -> ApiResult<Pat
     let extra = if gpu { "gpu" } else { "cpu" };
     if !module_importable(&py, "audio_separator").await
         || !module_importable(&py, "onnxruntime").await
+        || !module_importable(&py, "audioread").await
     {
         let pkg = format!("audio-separator[{extra}]");
+        // audioread is an optional dep audio_separator imports unconditionally.
         pip_install(
             state, job, &py,
-            &[pkg.as_str()],
+            &[pkg.as_str(), "audioread"],
             None, 0.05, "installing audio-separator",
         )
         .await?;
@@ -138,6 +273,10 @@ pub async fn ensure_python(state: &AppState, job: Option<&str>) -> ApiResult<Pat
     if gpu && !torch_cuda_ok(&py).await {
         ensure_torch_cuda(state, job, &py, 0.07, "installing CUDA torch").await;
     }
+    // Installed != importable: a broken native dep (libstdc++, CUDA) only
+    // shows up at import time — verify now so the job error is readable.
+    require_importable(&py, "audio_separator").await?;
+    require_importable(&py, "onnxruntime").await?;
     Ok(py)
 }
 
@@ -190,6 +329,7 @@ pub async fn ensure_transcribe(state: &AppState, diarize: bool, job: Option<&str
     if !module_importable(&py, "faster_whisper").await {
         pip_install(state, job, &py, &["faster-whisper"], None, 0.05, "installing faster-whisper").await?;
     }
+    require_importable(&py, "faster_whisper").await?;
     if diarize && !module_importable(&py, "pyannote.audio").await {
         pip_install(state, job, &py, &["pyannote.audio"], None, 0.06, "installing pyannote").await?;
         // pyannote needs torch; ensure CUDA build on GPU machines.

@@ -257,8 +257,12 @@ a.badge:hover { color: #fff; background: var(--accent); border-color: var(--acce
   height: 8px; background: var(--line); overflow: hidden;
   clip-path: polygon(0 0, 100% 0, calc(100% - 6px) 100%, 0 100%);
 }
-.job-label { white-space: nowrap; }
+.job-label {
+  white-space: nowrap; max-width: 52ch; overflow: hidden;
+  text-overflow: ellipsis; display: inline-block; vertical-align: middle;
+}
 .job-label.job-err { color: var(--warn); }
+.job-copy { flex: none; align-self: center; }
 .progress > div {
   height: 100%; width: 0;
   background: repeating-linear-gradient(90deg, var(--accent) 0 10px, transparent 10px 14px);

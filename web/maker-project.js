@@ -117,6 +117,16 @@ function watchJob(jobId, bar, onDone, onError) {
     label.className = "meta job-label";
     bar.after(label);
   }
+  const copyBtn = () => {
+    let b = bar.parentElement.querySelector(".job-copy");
+    if (!b) {
+      b = document.createElement("button");
+      b.className = "ghost job-copy";
+      b.type = "button";
+      bar.after(b);
+    }
+    return b;
+  };
   let finished = false;
   const show = (progress, stage) => {
     if (typeof progress === "number") fill.style.width = `${Math.round(progress * 100)}%`;
@@ -132,12 +142,24 @@ function watchJob(jobId, bar, onDone, onError) {
     if (ok) {
       label.textContent = "done";
       $("#job-status").textContent = "";
+      const cp = bar.parentElement.querySelector(".job-copy");
+      if (cp) cp.hidden = true;
       toast("Done"); onDone && onDone();
     } else {
-      label.textContent = `failed: ${err || "unknown"}`;
+      const msg = err || "unknown";
+      label.textContent = `failed: ${msg}`;
       label.classList.add("job-err");
       $("#job-status").textContent = "";
-      toast(`Job failed: ${err || "unknown"}`, true);
+      const cp = copyBtn();
+      cp.hidden = false;
+      cp.textContent = "copy error";
+      cp.onclick = () => {
+        navigator.clipboard?.writeText(msg).then(() => {
+          cp.textContent = "copied";
+          setTimeout(() => { cp.textContent = "copy error"; }, 1500);
+        });
+      };
+      toast(`Job failed: ${msg}`, true);
       onError && onError(err);
     }
   };
@@ -196,6 +218,17 @@ async function resumeJobWatch() {
       }
       label.textContent = `failed: ${failed.error || "unknown"}`;
       label.classList.add("job-err");
+      const cp = document.createElement("button");
+      cp.className = "ghost job-copy";
+      cp.type = "button";
+      cp.textContent = "copy error";
+      cp.onclick = () => {
+        navigator.clipboard?.writeText(failed.error || "unknown").then(() => {
+          cp.textContent = "copied";
+          setTimeout(() => { cp.textContent = "copy error"; }, 1500);
+        });
+      };
+      bar.after(cp);
     }
   } catch {}
 }
